@@ -5,10 +5,13 @@ Implements all 25 permutation algorithms plus the PermutationEngine class.
 """
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
+
+logger = logging.getLogger(__name__)
 
 # ── RFC 1123 domain label validation ──────────────────────────────────────────
 _VALID_LABEL_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?$")
@@ -74,7 +77,7 @@ TLD_TOP100: List[str] = TLD_TOP30 + [
     "dk", "ch", "at", "be", "cz", "sk", "hu", "ro", "bg", "hr",
     "lt", "lv", "ee", "si", "pt", "es", "it", "gr", "tr", "il",
     "za", "ng", "ke", "eg", "sa", "ae", "pk", "bd", "th", "vn",
-    "id", "ph", "sg", "my", "nz", "ar", "cl", "co", "pe", "ve",
+    "id", "ph", "sg", "my", "nz", "ar", "cl", "pe", "ve",
     "pro", "mobi", "name", "tel", "travel", "jobs", "academy", "agency",
     "cash", "click", "cloud", "digital", "expert", "finance", "fund",
     "global", "health", "media", "network", "news", "solutions", "tech",
@@ -463,9 +466,26 @@ TLD_IDN_UNICODE_MAP: Dict[str, str] = {
     "xn--zfr164b": "政务",
 }
 
-# Every real TLD known above, deduplicated in category order. Backs the
-# "all" / "full1500" presets so a rule can search the entire root zone.
-TLD_ALL: List[str] = (
+def _priority_first(tlds: List[str]) -> List[str]:
+    """
+    Order *tlds* so the curated TLD_TOP100 shortlist comes first (in shortlist
+    order), then everything else in its original order, without duplicates.
+
+    Only ALG-12 (TLD swap) walks a whole preset; every other algorithm combines
+    the brand with just the first 10-20 TLDs. Without this, the head of a big
+    preset is whatever sorts first alphabetically (".aaa", ".aarp" or ".ac",
+    ".ad"), so those algorithms would skip .com/.net/.org/.ua/... entirely.
+    """
+    unique = list(dict.fromkeys(tlds))
+    present = set(unique)
+    head = [t for t in TLD_TOP100 if t in present]
+    in_head = set(head)
+    return head + [t for t in unique if t not in in_head]
+
+
+# Every real TLD known above, deduplicated, most-abused first. Backs the "all"
+# preset so a rule can search the entire root zone.
+TLD_ALL: List[str] = _priority_first(
     TLD_GENERIC
     + TLD_COUNTRY_CODE
     + TLD_SPONSORED
@@ -491,23 +511,40 @@ def _build_tier(base: List[str], pool: List[str], size: int) -> List[str]:
 TLD_TOP500: List[str] = _build_tier(
     TLD_TOP100, TLD_GENERIC + TLD_COUNTRY_CODE, 500
 )
-# full1500: the complete, comprehensive TLD universe (all categories above).
+# Legacy name of the "all" preset (it never held 1,500 entries). Kept so old
+# imports and stored rules keep working; see TLD_LIST_ALIASES.
 TLD_FULL1500: List[str] = TLD_ALL
 
+# Each category preset holds the same TLDs as its TLD_* constant, reordered
+# most-abused first (see _priority_first) so every preset's head is useful.
 TLD_LISTS: Dict[str, List[str]] = {
     "top30": TLD_TOP30,
     "top100": TLD_TOP100,
     "top500": TLD_TOP500,
-    "full1500": TLD_FULL1500,
-    "generic": TLD_GENERIC,
-    "country_code": TLD_COUNTRY_CODE,
-    "sponsored": TLD_SPONSORED,
-    "infrastructure": TLD_INFRASTRUCTURE,
-    "restricted_generic": TLD_RESTRICTED_GENERIC,
-    "test": TLD_TEST,
-    "idn": TLD_IDN,
+    "generic": _priority_first(TLD_GENERIC),
+    "country_code": _priority_first(TLD_COUNTRY_CODE),
+    "sponsored": _priority_first(TLD_SPONSORED),
+    "infrastructure": _priority_first(TLD_INFRASTRUCTURE),
+    "restricted_generic": _priority_first(TLD_RESTRICTED_GENERIC),
+    "test": _priority_first(TLD_TEST),
+    "idn": _priority_first(TLD_IDN),
     "all": TLD_ALL,
 }
+
+# Old preset names that are accepted for backwards compatibility and resolve to
+# a canonical preset. "full1500" was an exact duplicate of "all".
+TLD_LIST_ALIASES: Dict[str, str] = {"full1500": "all"}
+
+DEFAULT_TLD_LIST = "top100"
+DEFAULT_MAX_VARIANTS = 10000
+MAX_VARIANTS_LIMIT = 50000
+
+
+def canonical_tld_list(name: Optional[str]) -> Optional[str]:
+    """Return the canonical preset key for *name*, or None if it is unknown."""
+    key = (name or "").strip().lower()
+    key = TLD_LIST_ALIASES.get(key, key)
+    return key if key in TLD_LISTS else None
 
 # ── ALG-14: Consonant substitutions ───────────────────────────────────────────
 CONSONANT_SUBS: Dict[str, List[str]] = {
@@ -685,14 +722,15 @@ PHISHING_KEYWORDS: List[str] = [
 @dataclass
 class GenerationConfig:
     """Configuration for the PermutationEngine."""
-    tld_list: str = "top100"               # top30|top100|top500|full1500|
-                                            # generic|country_code|sponsored|
+    tld_list: str = DEFAULT_TLD_LIST       # top30|top100|top500|all|generic|
+                                            # country_code|sponsored|
                                             # infrastructure|restricted_generic|
-                                            # test|idn|all
+                                            # test|idn  (legacy: full1500 = all)
     attack_words: str = "core"             # core|extended
-    include_idn: bool = True
+    include_idn: bool = True               # ALG-17/18: homoglyph look-alike *labels*
+                                            # (unrelated to the "idn" TLD preset)
     include_bitsquatting: bool = True
-    max_variants: int = 10000
+    max_variants: int = DEFAULT_MAX_VARIANTS
     similarity_threshold_pct: int = 70     # 30–100
     algorithms: List[str] = field(default_factory=list)  # empty = all
     custom_tlds: List[str] = field(default_factory=list)
@@ -708,6 +746,7 @@ class GenerationResult:
     filtered_count: int
     threshold_pct: int
     filtered_out: int
+    truncated: int = 0                     # passed the filter but cut by max_variants
 
 
 # ── PermutationEngine ──────────────────────────────────────────────────────────
@@ -725,11 +764,17 @@ class PermutationEngine:
 
     def __init__(self, config: Optional[GenerationConfig] = None) -> None:
         self.config = config or GenerationConfig()
-        self._tlds = (
-            self.config.custom_tlds
-            if self.config.custom_tlds
-            else TLD_LISTS.get(self.config.tld_list, TLD_TOP100)
-        )
+        if self.config.custom_tlds:
+            self._tlds = self.config.custom_tlds
+        else:
+            preset = canonical_tld_list(self.config.tld_list)
+            if preset is None:
+                logger.warning(
+                    "Unknown tld_list %r; falling back to %r",
+                    self.config.tld_list, DEFAULT_TLD_LIST,
+                )
+                preset = DEFAULT_TLD_LIST
+            self._tlds = TLD_LISTS[preset]
         self._attack_words = (
             ATTACK_WORDS_EXTENDED
             if self.config.attack_words == "extended"
@@ -786,11 +831,7 @@ class PermutationEngine:
                 if idn_tld_unicode:
                     is_idn = True
                     unicode_form = f"{label}.{idn_tld_unicode}"
-            try:
-                from Levenshtein import distance as lev_dist  # type: ignore
-                dist = lev_dist(label, protected_label)
-            except ImportError:
-                dist = _simple_levenshtein(label, protected_label)
+            dist = _levenshtein_distance(label, protected_label)
             variants.append({
                 "fqdn": fqdn,
                 "label": label,
@@ -952,11 +993,7 @@ class PermutationEngine:
                         key = fqdn_puny.lower()
                         if key not in seen:
                             seen.add(key)
-                            try:
-                                from Levenshtein import distance as lev_dist  # type: ignore
-                                dist = lev_dist(unicode_label, protected_label)
-                            except ImportError:
-                                dist = _simple_levenshtein(unicode_label, protected_label)
+                            dist = _levenshtein_distance(unicode_label, protected_label)
                             variants.append({
                                 "fqdn": fqdn_puny,
                                 "label": punycode_label,
@@ -1066,9 +1103,26 @@ class PermutationEngine:
 
         return variants
 
-    def _prioritise(self, variants: List[dict]) -> List[dict]:
-        """When over ceiling keep lowest Levenshtein distance first."""
-        return sorted(variants, key=lambda v: (v.get("levenshtein_distance") or 999, v["fqdn"]))
+    def _prioritise(self, variants: List[dict], original_tld: str = "") -> List[dict]:
+        """
+        Order variants so that, when the ceiling bites, the most convincing
+        look-alikes survive: lowest Levenshtein distance first (0 = same label
+        on another TLD, or a homoglyph of it), then the protected domain's own
+        TLD, then TLD popularity (position in the preset, most abused first),
+        then alphabetically for a stable order.
+        """
+        tld_rank: Dict[str, int] = {}
+        for i, tld in enumerate(self._tlds):
+            tld_rank.setdefault(tld, i)
+        unranked = len(tld_rank)
+
+        def sort_key(v: dict):
+            dist = v.get("levenshtein_distance")
+            tld = v["tld"]
+            rank = -1 if tld == original_tld else tld_rank.get(tld, unranked)
+            return (dist if dist is not None else 999, rank, v["fqdn"])
+
+        return sorted(variants, key=sort_key)
 
     def _is_valid_domain(self, fqdn: str) -> bool:
         """RFC 1123 domain validation."""
@@ -1129,9 +1183,14 @@ class PermutationEngine:
                 filtered_out.append(v)
 
         # Apply ceiling
-        prioritised = self._prioritise(filtered)
-        if len(prioritised) > self.config.max_variants:
-            prioritised = prioritised[: self.config.max_variants]
+        original_tld = ".".join(domain.lower().strip().rstrip(".").split(".")[1:])
+        prioritised = self._prioritise(filtered, original_tld)
+        limit = self.config.max_variants
+        if not limit or limit < 1:
+            limit = DEFAULT_MAX_VARIANTS
+        truncated = max(0, len(prioritised) - limit)
+        if truncated:
+            prioritised = prioritised[:limit]
 
         return GenerationResult(
             variants=prioritised,
@@ -1139,6 +1198,7 @@ class PermutationEngine:
             filtered_count=len(prioritised),
             threshold_pct=threshold,
             filtered_out=len(filtered_out),
+            truncated=truncated,
         )
 
 
@@ -1161,3 +1221,27 @@ def _simple_levenshtein(s1: str, s2: str) -> int:
             ))
         prev = curr
     return prev[-1]
+
+
+def _resolve_levenshtein():
+    """
+    Pick the fastest available Levenshtein implementation once, at import time.
+
+    This must not be done per call: a failed ``import`` is not cached, so
+    retrying an optional import for every generated variant re-scans
+    ``sys.path`` each time (milliseconds per variant, i.e. tens of seconds
+    for a few thousand variants).
+    """
+    try:
+        from rapidfuzz.distance import Levenshtein as _rf_levenshtein  # declared dependency
+        return _rf_levenshtein.distance
+    except ImportError:
+        pass
+    try:
+        from Levenshtein import distance as _c_distance  # type: ignore  # optional
+        return _c_distance
+    except ImportError:
+        return _simple_levenshtein
+
+
+_levenshtein_distance = _resolve_levenshtein()

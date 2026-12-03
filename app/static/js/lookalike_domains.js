@@ -22,15 +22,98 @@
     }
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-      throw new Error(err.detail || 'Request failed');
+      throw new Error(formatErrorDetail(err.detail));
     }
     return expectJson ? resp.json() : resp;
+  }
+
+  // FastAPI reports 422 validation failures as a list of {msg, ...} objects.
+  function formatErrorDetail(detail) {
+    if (Array.isArray(detail)) {
+      return detail.map(item => (item && item.msg) || '').filter(Boolean).join('; ') || 'Request failed';
+    }
+    return detail || 'Request failed';
   }
 
   function normalizeBool(value) {
     if (value === true) return 'Yes';
     if (value === false) return 'No';
     return '—';
+  }
+
+  const DEFAULT_MAX_VARIANTS = 10000;
+  const MAX_VARIANTS_LIMIT = 50000;
+
+  // Rules created before the duplicate "Full 1500" preset was removed may still store it.
+  const TLD_LIST_ALIASES = { full1500: 'all' };
+
+  // Keys and TLD counts mirror TLD_LISTS in app/services/lookalike/generators.py;
+  // tests/test_lookalike_tld_lists.py fails if they drift apart.
+  const TLD_LIST_INFO = {
+    top30: {
+      label: 'Top 30',
+      description: 'The 30 most-abused TLDs (.com, .net, .org, .info, .xyz, ...). Fastest scan.',
+    },
+    top100: {
+      label: 'Top 100',
+      description: 'The ~100 most-abused TLDs. Recommended default.',
+    },
+    top500: {
+      label: 'Top 500',
+      description: 'The Top 100 plus 400 more generic TLDs.',
+    },
+    all: {
+      label: 'All TLDs',
+      count: 1442,
+      description: 'Every TLD in the IANA root zone: generic, country-code, sponsored, infrastructure, restricted, test and IDN. Largest variant count and slowest scan.',
+    },
+    generic: {
+      label: 'Generic (gTLD)',
+      count: 1021,
+      description: 'Generic TLDs only (.com, .org, .app, .dev, .blog, ...).',
+    },
+    country_code: {
+      label: 'Country-Code (ccTLD)',
+      count: 248,
+      description: 'Country-code TLDs only (.ua, .ru, .de, .fr, .uk, ...).',
+    },
+    sponsored: {
+      label: 'Sponsored (sTLD)',
+      count: 14,
+      description: 'Sponsored TLDs only (.aero, .asia, .cat, .coop, .edu, .gov, .int, .jobs, .mil, .museum, .post, .tel, .travel, .xxx).',
+    },
+    restricted_generic: {
+      label: 'Restricted Generic',
+      count: 3,
+      description: 'Restricted generic TLDs only (.biz, .name, .pro).',
+    },
+    infrastructure: {
+      label: 'Infrastructure (.arpa)',
+      count: 1,
+      description: 'The infrastructure TLD .arpa only.',
+    },
+    test: {
+      label: 'Test / Developer',
+      count: 4,
+      description: 'Reserved developer test names only (.test, .example, .invalid, .localhost).',
+    },
+    idn: {
+      label: 'Internationalized (IDN TLDs)',
+      count: 151,
+      description: 'Internationalized TLDs only (Chinese, Arabic, Cyrillic and other scripts, in their xn-- form).',
+    },
+  };
+
+  function canonicalTldList(value) {
+    const key = String(value || '').trim().toLowerCase();
+    const canonical = TLD_LIST_ALIASES[key] || key;
+    return TLD_LIST_INFO[canonical] ? canonical : 'top100';
+  }
+
+  function normalizeMaxVariants(value) {
+    const n = Math.trunc(Number(value));
+    if (!Number.isFinite(n) || n < 1) return DEFAULT_MAX_VARIANTS;
+    return Math.min(n, MAX_VARIANTS_LIMIT);
   }
 
   document.addEventListener('alpine:init', () => {
@@ -103,7 +186,7 @@
           attack_words: 'core',
           include_idn: true,
           include_bitsquatting: true,
-          max_variants: 10000,
+          max_variants: DEFAULT_MAX_VARIANTS,
           similarity_threshold_pct: 70,
           alert_threshold: 50,
           watch_mode_enabled: false,
@@ -127,21 +210,20 @@
       },
 
       formatTldLabel(value) {
-        const labels = {
-          top30: 'Top 30',
-          top100: 'Top 100',
-          top500: 'Top 500',
-          full1500: 'Full 1500 (all TLDs)',
-          generic: 'Generic (gTLD)',
-          country_code: 'Country-Code (ccTLD)',
-          sponsored: 'Sponsored (sTLD)',
-          restricted_generic: 'Restricted Generic',
-          infrastructure: 'Infrastructure (.arpa)',
-          test: 'Test / Developer',
-          idn: 'Internationalized (IDN)',
-          all: 'All categories combined',
-        };
-        return labels[value] || value || '—';
+        const info = TLD_LIST_INFO[TLD_LIST_ALIASES[value] || value];
+        return (info && info.label) || value || '—';
+      },
+
+      tldListHint() {
+        const info = TLD_LIST_INFO[canonicalTldList(this.ruleForm.tld_list)];
+        if (!info) return '';
+        const size = info.count ? `${info.count.toLocaleString('en-US')} TLDs. ` : '';
+        return `${size}${info.description} TLD swaps (acme.com → acme.net) try every TLD in the list; typo, keyword and homoglyph variants only use its first 10–20 TLDs.`;
+      },
+
+      clampMaxVariants() {
+        this.ruleForm.max_variants = normalizeMaxVariants(this.ruleForm.max_variants);
+        this.scheduleRulePreview();
       },
 
       formatAttackWordsLabel(value) {
@@ -347,11 +429,11 @@
           name: rule.name || '',
           protected_domain: rule.protected_domain || '',
           brand_terms_text: (rule.brand_terms || []).join(', '),
-          tld_list: rule.tld_list || 'top100',
+          tld_list: canonicalTldList(rule.tld_list),
           attack_words: rule.attack_words || 'core',
           include_idn: rule.include_idn !== false,
           include_bitsquatting: rule.include_bitsquatting !== false,
-          max_variants: rule.max_variants || 10000,
+          max_variants: normalizeMaxVariants(rule.max_variants),
           similarity_threshold_pct: rule.similarity_threshold_pct || 70,
           alert_threshold: rule.alert_threshold || 50,
           watch_mode_enabled: !!rule.watch_mode_enabled,
@@ -381,11 +463,11 @@
           name: String(this.ruleForm.name || '').trim(),
           protected_domain: String(this.ruleForm.protected_domain || '').trim(),
           brand_terms: this.parsedBrandTerms(),
-          tld_list: this.ruleForm.tld_list,
+          tld_list: canonicalTldList(this.ruleForm.tld_list),
           attack_words: this.ruleForm.attack_words,
           include_idn: !!this.ruleForm.include_idn,
           include_bitsquatting: !!this.ruleForm.include_bitsquatting,
-          max_variants: Number(this.ruleForm.max_variants || 0),
+          max_variants: normalizeMaxVariants(this.ruleForm.max_variants),
           similarity_threshold_pct: Number(this.ruleForm.similarity_threshold_pct || 0),
           alert_threshold: Number(this.ruleForm.alert_threshold || 50),
           watch_mode_enabled: !!this.ruleForm.watch_mode_enabled,

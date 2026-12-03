@@ -9,6 +9,7 @@ import io
 import asyncio
 import json
 import logging
+import socket
 from datetime import datetime, timezone
 from typing import AsyncIterator, List, Optional
 
@@ -22,6 +23,15 @@ from app.api.auth import get_current_user
 from app.database import get_db
 from app.models import Brand, Integration, LookalikeDomain, LookalikeRule, RuleTrustedDomain, User
 from app.services.crypto import decrypt
+from app.services.lookalike.generators import (
+    DEFAULT_MAX_VARIANTS,
+    MAX_VARIANTS_LIMIT,
+    TLD_LISTS,
+    GenerationConfig,
+    GenerationResult,
+    PermutationEngine,
+    canonical_tld_list,
+)
 from app.utils.sanitize import sanitize_string
 
 logger = logging.getLogger(__name__)
@@ -35,6 +45,22 @@ def _utcnow() -> datetime:
 
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
 
+def _check_tld_list(v: Optional[str]) -> Optional[str]:
+    """Accept only known TLD presets; legacy aliases (full1500) become canonical."""
+    if v is None or not v.strip():
+        return None
+    canonical = canonical_tld_list(v)
+    if canonical is None:
+        raise ValueError(f"tld_list must be one of: {', '.join(TLD_LISTS)}")
+    return canonical
+
+
+def _check_max_variants(v: Optional[int]) -> Optional[int]:
+    if v is not None and not (1 <= v <= MAX_VARIANTS_LIMIT):
+        raise ValueError(f"max_variants must be between 1 and {MAX_VARIANTS_LIMIT}")
+    return v
+
+
 class RuleCreate(BaseModel):
     brand_id: Optional[int] = None
     name: str
@@ -45,7 +71,7 @@ class RuleCreate(BaseModel):
     attack_words: Optional[str] = "core"
     include_idn: Optional[bool] = True
     include_bitsquatting: Optional[bool] = True
-    max_variants: Optional[int] = 10000
+    max_variants: Optional[int] = DEFAULT_MAX_VARIANTS
     similarity_threshold_pct: Optional[int] = 70
     alert_threshold: Optional[int] = 50
     active: Optional[bool] = True
@@ -53,6 +79,9 @@ class RuleCreate(BaseModel):
     watch_feed_source: Optional[str] = "whoisds"
     watch_alert_email: Optional[str] = ""
     watch_alert_telegram: Optional[str] = ""
+
+    _validate_tld_list = field_validator("tld_list")(_check_tld_list)
+    _validate_max_variants = field_validator("max_variants")(_check_max_variants)
 
     @field_validator("similarity_threshold_pct")
     @classmethod
@@ -87,6 +116,9 @@ class RulePatch(BaseModel):
     watch_alert_email: Optional[str] = None
     watch_alert_telegram: Optional[str] = None
 
+    _validate_tld_list = field_validator("tld_list")(_check_tld_list)
+    _validate_max_variants = field_validator("max_variants")(_check_max_variants)
+
     @field_validator("similarity_threshold_pct")
     @classmethod
     def validate_threshold(cls, v):
@@ -109,8 +141,11 @@ class RulePreviewBody(BaseModel):
     attack_words: Optional[str] = "core"
     include_idn: Optional[bool] = True
     include_bitsquatting: Optional[bool] = True
-    max_variants: Optional[int] = 10000
+    max_variants: Optional[int] = DEFAULT_MAX_VARIANTS
     similarity_threshold_pct: Optional[int] = 70
+
+    _validate_tld_list = field_validator("tld_list")(_check_tld_list)
+    _validate_max_variants = field_validator("max_variants")(_check_max_variants)
 
     @field_validator("similarity_threshold_pct")
     @classmethod
@@ -169,6 +204,33 @@ def _rule_to_dict(rule: LookalikeRule) -> dict:
         "last_scan_at": rule.last_scan_at.isoformat() if rule.last_scan_at else None,
         "created_at": rule.created_at.isoformat() if rule.created_at else None,
         "updated_at": rule.updated_at.isoformat() if rule.updated_at else None,
+    }
+
+
+async def _generate_variants(
+    config: GenerationConfig,
+    domain: str,
+    simulate_threshold: Optional[int] = None,
+) -> GenerationResult:
+    """
+    Generate and filter look-alike variants in a worker thread.
+
+    The engine is pure Python and needs up to ~1 s for 10k variants; running it
+    inline would freeze the event loop (every other request and live scan
+    stream) for that long. Engines are built per call, so this is thread-safe.
+    """
+    engine = PermutationEngine(config)
+    return await asyncio.to_thread(engine.generate_and_filter, domain, simulate_threshold)
+
+
+def _preview_counts(gen_result: GenerationResult) -> dict:
+    return {
+        "raw_count": gen_result.raw_count,
+        "filtered_count": gen_result.filtered_count,
+        "threshold_pct": gen_result.threshold_pct,
+        "filtered_out": gen_result.filtered_out,
+        # Variants that passed the similarity filter but were cut by max_variants.
+        "truncated": gen_result.truncated,
     }
 
 
@@ -433,25 +495,17 @@ async def preview_rule_draft(
     _: User = Depends(get_current_user),
 ):
     """Preview variant counts for an unsaved rule draft."""
-    from app.services.lookalike.generators import GenerationConfig, PermutationEngine
-
     config = GenerationConfig(
         tld_list=body.tld_list or "top100",
         attack_words=body.attack_words or "core",
         include_idn=body.include_idn if body.include_idn is not None else True,
         include_bitsquatting=body.include_bitsquatting if body.include_bitsquatting is not None else True,
-        max_variants=body.max_variants or 10000,
+        max_variants=body.max_variants or DEFAULT_MAX_VARIANTS,
         similarity_threshold_pct=body.similarity_threshold_pct or 70,
         algorithms=body.algorithms or [],
     )
-    engine = PermutationEngine(config)
-    gen_result = engine.generate_and_filter(body.protected_domain)
-    return {
-        "raw_count": gen_result.raw_count,
-        "filtered_count": gen_result.filtered_count,
-        "threshold_pct": gen_result.threshold_pct,
-        "filtered_out": gen_result.filtered_out,
-    }
+    gen_result = await _generate_variants(config, body.protected_domain)
+    return _preview_counts(gen_result)
 
 
 @router.delete("/rules/{rule_id}", status_code=204)
@@ -503,7 +557,6 @@ async def scan_rule(
         for td in td_result.scalars().all()
     ]
 
-    from app.services.lookalike.generators import GenerationConfig, PermutationEngine
     from app.services.lookalike.trusted_domains import TrustedDomainMatcher
     from app.services.lookalike.threat_scorer import ThreatScorer
 
@@ -512,12 +565,11 @@ async def scan_rule(
         attack_words=rule.attack_words or "core",
         include_idn=rule.include_idn,
         include_bitsquatting=rule.include_bitsquatting,
-        max_variants=rule.max_variants or 10000,
+        max_variants=rule.max_variants or DEFAULT_MAX_VARIANTS,
         similarity_threshold_pct=rule.similarity_threshold_pct or 70,
         algorithms=json.loads(rule.algorithms or "[]"),
     )
-    engine = PermutationEngine(config)
-    gen_result = engine.generate_and_filter(rule.protected_domain)
+    gen_result = await _generate_variants(config, rule.protected_domain)
     variants = gen_result.variants
     total = len(variants)
     vt_api_key = await _get_integration_api_key(db, "virustotal")
@@ -751,6 +803,7 @@ async def scan_rule(
             "registered": registered_count,
             "trusted": trusted_count,
             "unregistered": total - registered_count - trusted_count,
+            "truncated": gen_result.truncated,
         }
         yield f"event: done\ndata: {json.dumps(summary)}\n\n"
 
@@ -770,25 +823,17 @@ async def preview_rule(
     if not rule:
         raise HTTPException(status_code=404, detail="Rule not found")
 
-    from app.services.lookalike.generators import GenerationConfig, PermutationEngine
-
     config = GenerationConfig(
         tld_list=rule.tld_list or "top100",
         attack_words=rule.attack_words or "core",
         include_idn=rule.include_idn,
         include_bitsquatting=rule.include_bitsquatting,
-        max_variants=rule.max_variants or 10000,
+        max_variants=rule.max_variants or DEFAULT_MAX_VARIANTS,
         similarity_threshold_pct=rule.similarity_threshold_pct or 70,
         algorithms=json.loads(rule.algorithms or "[]"),
     )
-    engine = PermutationEngine(config)
-    gen_result = engine.generate_and_filter(rule.protected_domain, simulate_threshold=simulate_threshold)
-    return {
-        "raw_count": gen_result.raw_count,
-        "filtered_count": gen_result.filtered_count,
-        "threshold_pct": gen_result.threshold_pct,
-        "filtered_out": gen_result.filtered_out,
-    }
+    gen_result = await _generate_variants(config, rule.protected_domain, simulate_threshold)
+    return _preview_counts(gen_result)
 
 
 # ── Domains ───────────────────────────────────────────────────────────────────
@@ -1184,51 +1229,86 @@ async def trigger_alerts(
 
 # ── Internal DNS/HTTP helpers ─────────────────────────────────────────────────
 
+# c-ares codes meaning "a nameserver answered: no such record / no such name".
+# Anything else (ECONNREFUSED, ETIMEOUT, SERVFAIL, ...) says nothing about the domain.
+_ARES_NEGATIVE_ANSWERS = frozenset({1, 4, 8})  # ENODATA, ENOTFOUND, EBADNAME
+_dns_fallback_warned = False
+
+
+async def _os_resolve_a(fqdn: str, timeout: float = 5.0) -> Optional[str]:
+    """Resolve an A record through the operating system's resolver. Never raises."""
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(
+                fqdn, None, family=socket.AF_INET, type=socket.SOCK_STREAM
+            ),
+            timeout,
+        )
+        return infos[0][4][0] if infos else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _check_dns_simple(fqdn: str) -> dict:
     """
-    Perform async DNS checks for A, MX, NS records using aiodns.
-    Falls back to socket.gethostbyname if aiodns unavailable.
+    Check A, MX and NS records for *fqdn* with aiodns. Never raises.
+
+    c-ares can fail to load the host's resolver settings (seen on Windows hosts
+    with several adapters/VPNs). Every query then fails with "could not contact
+    DNS servers", which looks exactly like "domain does not exist" and would
+    mark a whole scan unregistered. So a query only counts as an answer when a
+    nameserver replied (records, or NXDOMAIN/NODATA). If none of the three did,
+    fall back to the OS resolver for the A record; MX/NS stay False in that
+    degraded mode.
     """
+    global _dns_fallback_warned
+
     result: dict = {
         "has_a_record": False,
         "has_mx_record": False,
         "has_ns_record": False,
         "ip": None,
     }
+    answered = False
     try:
         import aiodns  # type: ignore
-        import asyncio
 
         resolver = aiodns.DNSResolver()
 
         async def _query(qtype: str):
             try:
-                return await resolver.query(fqdn, qtype)
-            except Exception:
-                return None
+                return await resolver.query(fqdn, qtype), True
+            except aiodns.error.DNSError as exc:
+                code = exc.args[0] if exc.args else None
+                return None, code in _ARES_NEGATIVE_ANSWERS
+            except Exception:  # noqa: BLE001
+                return None, False
 
-        a_res, mx_res, ns_res = await asyncio.gather(
-            _query("A"), _query("MX"), _query("NS"), return_exceptions=True
+        (a_res, a_ok), (mx_res, mx_ok), (ns_res, ns_ok) = await asyncio.gather(
+            _query("A"), _query("MX"), _query("NS")
         )
-        if a_res and not isinstance(a_res, Exception):
+        answered = a_ok or mx_ok or ns_ok
+        if a_res:
             result["has_a_record"] = True
             result["ip"] = str(a_res[0].host) if hasattr(a_res[0], "host") else None
-        if mx_res and not isinstance(mx_res, Exception):
+        if mx_res:
             result["has_mx_record"] = True
-        if ns_res and not isinstance(ns_res, Exception):
+        if ns_res:
             result["has_ns_record"] = True
+    except Exception:  # noqa: BLE001 - aiodns missing or unusable
+        answered = False
 
-    except ImportError:
-        import asyncio
-        import socket
-
-        loop = asyncio.get_event_loop()
-        try:
-            ip = await loop.run_in_executor(None, socket.gethostbyname, fqdn)
+    if not answered:
+        if not _dns_fallback_warned:
+            _dns_fallback_warned = True
+            logger.warning(
+                "aiodns could not reach a nameserver; using the OS resolver "
+                "(A records only) for look-alike DNS checks"
+            )
+        ip = await _os_resolve_a(fqdn)
+        if ip:
             result["has_a_record"] = True
             result["ip"] = ip
-        except Exception:
-            pass
 
     return result
 
@@ -1284,7 +1364,7 @@ async def _check_http_simple(fqdn: str, protected_domain: str) -> dict:
             except Exception:
                 result["ssl_valid"] = False
 
-    except ImportError:
+    except Exception:  # noqa: BLE001 - a failed probe must never abort the scan
         pass
 
     return result

@@ -317,6 +317,10 @@ def _migrate_lookalike_rules(conn) -> None:
             conn.execute(
                 text("ALTER TABLE lookalike_rules ADD COLUMN watch_alert_telegram TEXT DEFAULT ''")
             )
+        # The "full1500" TLD preset was an exact duplicate of "all"; fold stored rules into it.
+        conn.execute(
+            text("UPDATE lookalike_rules SET tld_list = 'all' WHERE tld_list = 'full1500'")
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not migrate lookalike_rules: %s", exc)
 
