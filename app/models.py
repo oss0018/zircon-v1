@@ -501,6 +501,43 @@ class EvidenceCustodyEvent(Base):
     recorded_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class CompanyCase(Base):
+    __tablename__ = "company_cases"
+    id = Column(Integer, primary_key=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    description = Column(Text, nullable=False, default="")
+    companies_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow)
+    snapshots = relationship("CompanyCaseSnapshot", cascade="all, delete-orphan")
+    reviews = relationship("CompanyCaseLeadReview", cascade="all, delete-orphan")
+
+
+class CompanyCaseSnapshot(Base):
+    __tablename__ = "company_case_snapshots"
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("company_cases.id"), nullable=False, index=True)
+    result_json = Column(Text, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    shared_indicator_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
+class CompanyCaseLeadReview(Base):
+    __tablename__ = "company_case_lead_reviews"
+    __table_args__ = (UniqueConstraint("case_id", "indicator_type", "indicator_value"),)
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("company_cases.id"), nullable=False, index=True)
+    indicator_type = Column(String(32), nullable=False)
+    indicator_value = Column(String(512), nullable=False)
+    status = Column(String(20), nullable=False)
+    note = Column(Text, nullable=False, default="")
+    reviewer_id = Column(Integer, nullable=False)
+    reviewer_username = Column(String(50), nullable=False)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class WatchedFolder(Base):
     __tablename__ = "watched_folders"
     id = Column(Integer, primary_key=True)

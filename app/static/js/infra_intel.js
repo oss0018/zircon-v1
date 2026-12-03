@@ -125,6 +125,15 @@ document.addEventListener('alpine:init', () => {
     graphInvestigations: [],
     graphResult: null,
     graphLoading: false,
+    graphSnapshot: null,
+    cases: [],
+    caseId: null,
+    caseTitle: '',
+    caseDescription: '',
+    caseSnapshots: [],
+    caseChanges: null,
+    caseDirty: false,
+    caseLoading: false,
     walletWatches: [],
     walletChain: 'btc',
     walletAddress: '',
@@ -250,6 +259,7 @@ document.addEventListener('alpine:init', () => {
     async openConnections() {
       this.activeTab = 'connections';
       this.graphInvestigations = [];
+      this.loadCases();
       try {
         let offset = 0;
         let page;
@@ -264,12 +274,11 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
-    async buildConnections() {
-      this.graphResult = null;
+    collectGraphCompanies() {
       const names = this.graphCompanies.map(company => company.name.trim().toLowerCase());
       if (names.some(name => !name) || new Set(names).size !== names.length) {
         showToast('Enter a distinct name for each company', 'error');
-        return;
+        return null;
       }
       const wallets = this.graphCompanies.map(company => [
         ...company.btcWallets.split(/\r?\n/).map(address => ({ chain: 'btc', address: address.trim() })),
@@ -280,25 +289,178 @@ document.addEventListener('alpine:init', () => {
         company.investigationIds.length > 50 || wallets[index].length > 50
       ))) {
         showToast('Assign at least one investigation or wallet; maximum 50 of each per company', 'error');
-        return;
+        return null;
       }
       if (new Set(this.graphCompanies.flatMap(company => company.investigationIds)).size > 100) {
         showToast('Select at most 100 distinct investigations', 'error');
-        return;
+        return null;
       }
+      return this.graphCompanies.map((company, index) => ({
+        name: company.name.trim(),
+        investigation_ids: company.investigationIds.map(Number),
+        wallets: wallets[index],
+      }));
+    },
+
+    graphEdited() {
+      this.graphResult = null;
+      this.graphSnapshot = null;
+      this.caseDirty = true;
+    },
+
+    requestError(e) {
+      return e.message === '[object Object]' ? 'Check the entered values, wallet address formats and duplicates' : e.message;
+    },
+
+    async buildConnections() {
+      this.graphResult = null;
+      this.graphSnapshot = null;
+      const companies = this.collectGraphCompanies();
+      if (!companies) return;
       this.graphLoading = true;
       try {
-        this.graphResult = await api.post('/company-connections/graph', {
-          companies: this.graphCompanies.map((company, index) => ({
-            name: company.name.trim(),
-            investigation_ids: company.investigationIds.map(Number),
-            wallets: wallets[index],
-          })),
-        });
+        this.graphResult = await api.post('/company-connections/graph', { companies });
       } catch (e) {
-        showToast(e.message === '[object Object]' ? 'Check wallet address formats and remove duplicate addresses' : e.message, 'error');
+        showToast(this.requestError(e), 'error');
       } finally {
         this.graphLoading = false;
+      }
+    },
+
+    async loadCases() {
+      try {
+        this.cases = await api.get('/company-cases');
+      } catch (e) {
+        this.cases = [];
+        showToast(e.message, 'error');
+      }
+    },
+
+    resetCase() {
+      this.caseId = null;
+      this.caseTitle = '';
+      this.caseDescription = '';
+      this.caseSnapshots = [];
+      this.caseChanges = null;
+      this.caseDirty = false;
+      this.graphResult = null;
+      this.graphSnapshot = null;
+    },
+
+    newCase() {
+      this.resetCase();
+      this.graphCompanies = [
+        { name: '', investigationIds: [], btcWallets: '', tronWallets: '' },
+        { name: '', investigationIds: [], btcWallets: '', tronWallets: '' },
+      ];
+    },
+
+    async openCase(id) {
+      try {
+        const data = await api.get(`/company-cases/${id}`);
+        this.resetCase();
+        this.caseId = data.id;
+        this.caseTitle = data.title;
+        this.caseDescription = data.description;
+        this.caseSnapshots = data.snapshots;
+        this.graphCompanies = data.companies.map(company => ({
+          name: company.name,
+          investigationIds: company.investigation_ids.map(String),
+          btcWallets: company.wallets.filter(wallet => wallet.chain === 'btc').map(wallet => wallet.address).join('\n'),
+          tronWallets: company.wallets.filter(wallet => wallet.chain === 'usdt_trc20').map(wallet => wallet.address).join('\n'),
+        }));
+        const available = new Set(this.graphInvestigations.map(inv => String(inv.id)));
+        if (this.graphCompanies.some(company => company.investigationIds.some(id => !available.has(id)))) {
+          showToast('Some saved investigations are no longer available as completed investigations; saving this case would remove them.', 'error');
+        }
+      } catch (e) {
+        showToast(e.message, 'error');
+      }
+    },
+
+    async saveCase() {
+      const title = this.caseTitle.trim();
+      if (!title) {
+        showToast('Enter a case title', 'error');
+        return;
+      }
+      const companies = this.collectGraphCompanies();
+      if (!companies) return;
+      this.caseLoading = true;
+      try {
+        const body = { title, description: this.caseDescription, companies };
+        const data = this.caseId
+          ? await api.put(`/company-cases/${this.caseId}`, body)
+          : await api.post('/company-cases', body);
+        this.caseId = data.id;
+        this.caseTitle = data.title;
+        this.caseSnapshots = data.snapshots;
+        this.caseDirty = false;
+        showToast('Case saved', 'success');
+        await this.loadCases();
+      } catch (e) {
+        showToast(this.requestError(e), 'error');
+      } finally {
+        this.caseLoading = false;
+      }
+    },
+
+    async deleteCase() {
+      if (!this.caseId || !confirm('Delete this case, its snapshots and reviews?')) return;
+      try {
+        await api.delete(`/company-cases/${this.caseId}`);
+        this.newCase();
+        await this.loadCases();
+      } catch (e) {
+        showToast(e.message, 'error');
+      }
+    },
+
+    async takeSnapshot() {
+      if (!this.caseId || this.caseDirty) return;
+      this.caseLoading = true;
+      try {
+        const data = await api.post(`/company-cases/${this.caseId}/snapshots`);
+        this.caseChanges = data.changes_since_previous;
+        this.showSnapshot(data);
+        const detail = await api.get(`/company-cases/${this.caseId}`);
+        this.caseSnapshots = detail.snapshots;
+        await this.loadCases();
+      } catch (e) {
+        showToast(e.message, 'error');
+      } finally {
+        this.caseLoading = false;
+      }
+    },
+
+    async openSnapshot(id) {
+      try {
+        this.caseChanges = null;
+        this.showSnapshot(await api.get(`/company-cases/${this.caseId}/snapshots/${id}`));
+      } catch (e) {
+        showToast(e.message, 'error');
+      }
+    },
+
+    showSnapshot(data) {
+      this.graphResult = data.result;
+      this.graphSnapshot = { id: data.id, created_at: data.created_at, sha256: data.sha256 };
+    },
+
+    async reviewIndicator(indicator, status, note) {
+      if (['dismissed', 'corroborated'].includes(status) && !note.trim()) {
+        showToast('Record the basis for this decision in the note', 'error');
+        return;
+      }
+      try {
+        const review = await api.put(`/company-cases/${this.caseId}/reviews`, {
+          snapshot_id: this.graphSnapshot.id, indicator_type: indicator.type,
+          indicator_value: indicator.value, status, note,
+        });
+        indicator.review = review.status === 'unreviewed' ? null : review;
+        showToast('Review saved', 'success');
+      } catch (e) {
+        showToast(this.requestError(e), 'error');
       }
     },
 
