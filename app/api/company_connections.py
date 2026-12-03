@@ -140,7 +140,11 @@ async def company_connection_graph(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    ids = {i for company in body.companies for i in company.investigation_ids}
+    return await build_connection_graph(db, body.companies)
+
+
+async def build_connection_graph(db: AsyncSession, assignments: list[CompanyAssignment]) -> dict:
+    ids = {i for company in assignments for i in company.investigation_ids}
     investigations = (await db.execute(
         select(InfraInvestigation).where(InfraInvestigation.id.in_(ids))
     )).scalars().all()
@@ -182,7 +186,7 @@ async def company_connection_graph(
                 observed_ips[finding.id] = indicator
 
     observations = defaultdict(lambda: defaultdict(list))
-    for company_index, company in enumerate(body.companies):
+    for company_index, company in enumerate(assignments):
         for wallet in company.wallets:
             observations[(f"wallet_{wallet.chain}", wallet.address)][company_index].append({
                 "investigation_id": None, "finding_id": None,
@@ -230,7 +234,7 @@ async def company_connection_graph(
             ],
         })
     return {
-        "companies": [company.model_dump() for company in body.companies],
+        "companies": [company.model_dump() for company in assignments],
         "shared_indicators": shared,
         "certificate_coverage": cert_coverage,
         "tls_endpoint_coverage": tls_ip_coverage,

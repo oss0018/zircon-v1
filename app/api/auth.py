@@ -9,7 +9,7 @@ from sqlalchemy import select, update
 
 from app.config import settings
 from app.database import get_db
-from app.models import EvidenceArchive, User
+from app.models import CompanyCase, EvidenceArchive, User
 from app.schemas import Token, UserCreate, UserOut, LoginRequest
 
 router = APIRouter()
@@ -128,6 +128,10 @@ async def delete_user(user_id: int, db: AsyncSession = Depends(get_db),
         EvidenceArchive.owner_id == user_id,
     ).limit(1))).scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="Cannot delete an account that owns saved evidence packages")
+    if (await db.execute(select(CompanyCase.id).where(
+        CompanyCase.owner_id == user_id,
+    ).limit(1))).scalar_one_or_none() is not None:
+        raise HTTPException(status_code=409, detail="Cannot delete an account that owns company cases")
     await db.delete(user)
     await db.commit()
     return {"ok": True}

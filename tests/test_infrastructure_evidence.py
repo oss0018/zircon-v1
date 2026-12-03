@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api.auth import get_current_user
 from app.database import get_db
 from app.main import app
-from app.models import EvidenceArchive, EvidenceCustodyEvent, InfraFinding, InfraInvestigation, User
+from app.models import (
+    CompanyCase, EvidenceArchive, EvidenceCustodyEvent, InfraFinding, InfraInvestigation, User,
+)
 
 
 def test_export_contains_selected_records_and_verifiable_manifest(tmp_path):
@@ -70,7 +72,7 @@ def test_saved_packages_are_owner_scoped_immutable_and_audited(tmp_path):
     async def setup():
         async with engine.begin() as conn:
             for table in (User.__table__, InfraInvestigation.__table__, InfraFinding.__table__,
-                          EvidenceArchive.__table__, EvidenceCustodyEvent.__table__):
+                          EvidenceArchive.__table__, EvidenceCustodyEvent.__table__, CompanyCase.__table__):
                 await conn.run_sync(table.create)
         async with sessions() as db:
             db.add_all([

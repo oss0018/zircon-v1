@@ -6731,38 +6731,95 @@
 
                   <div x-show="activeTab === 'connections'" class="card mb-4">
                     <div class="card-title">Company connection graph</div>
-                    <p class="text-sm">Assign completed infrastructure investigations or wallet addresses to each company. Assignments are not verified or saved. Wallets are compared locally without querying a blockchain.</p>
+                    <p class="text-sm">Assign completed infrastructure investigations or wallet addresses to each company. Assignments are not verified. Wallets are compared locally without querying a blockchain. Save the assignments as a case to keep dated snapshots of the comparison and record your review of each lead.</p>
+                    <div class="card mb-4">
+                      <div class="card-title">Saved cases</div>
+                      <p class="text-sm" x-show="cases.length === 0">No saved cases yet.</p>
+                      <template x-for="savedCase in cases" :key="savedCase.id">
+                        <div class="flex gap-2" style="align-items:center;">
+                          <button class="btn btn-sm btn-secondary" @click="openCase(savedCase.id)" :aria-current="savedCase.id === caseId ? 'true' : null" x-text="savedCase.title"></button>
+                          <span class="text-sm" x-text="savedCase.company_count + ' companies · ' + savedCase.snapshot_count + ' snapshots · updated ' + savedCase.updated_at"></span>
+                        </div>
+                      </template>
+                      <label class="form-label" for="case-title">Case title</label>
+                      <input class="form-input" id="case-title" x-model="caseTitle" maxlength="200" />
+                      <label class="form-label" for="case-description">Case notes (optional)</label>
+                      <textarea class="form-input" id="case-description" x-model="caseDescription" maxlength="5000" rows="2"></textarea>
+                      <div class="flex gap-2">
+                        <button class="btn btn-sm btn-primary" :disabled="caseLoading" @click="saveCase()" x-text="caseId ? 'Save changes' : 'Save as new case'"></button>
+                        <button class="btn btn-sm btn-secondary" :disabled="caseLoading || !caseId || caseDirty" @click="takeSnapshot()" title="Snapshots are taken from the saved assignments">Save snapshot</button>
+                        <button class="btn btn-sm btn-secondary" @click="newCase()">New case</button>
+                        <button class="btn btn-sm btn-secondary" x-show="caseId" @click="deleteCase()">Delete case</button>
+                      </div>
+                      <p class="text-sm" x-show="caseId && caseDirty">Unsaved changes. Save the case before taking a snapshot.</p>
+                      <template x-if="caseId && caseSnapshots.length">
+                        <div class="mt-4">
+                          <strong>Snapshot history</strong>
+                          <template x-for="snapshot in caseSnapshots" :key="snapshot.id">
+                            <div class="flex gap-2" style="align-items:center;">
+                              <button class="btn btn-sm btn-secondary" @click="openSnapshot(snapshot.id)" x-text="'Snapshot #' + snapshot.id"></button>
+                              <span class="text-sm" x-text="snapshot.created_at + ' · ' + snapshot.shared_indicator_count + ' shared indicators · SHA-256 ' + snapshot.sha256.slice(0, 12) + '…'"></span>
+                            </div>
+                          </template>
+                        </div>
+                      </template>
+                    </div>
                     <template x-for="(company, index) in graphCompanies" :key="index">
                       <div class="form-group">
                         <label class="form-label" :for="'graph-name-' + index" x-text="'Company ' + (index + 1)"></label>
-                        <input class="form-input" :id="'graph-name-' + index" x-model="company.name" @input="graphResult = null" maxlength="200" placeholder="Company name" />
+                        <input class="form-input" :id="'graph-name-' + index" x-model="company.name" @input="graphEdited()" maxlength="200" placeholder="Company name" />
                         <label class="form-label" :for="'graph-investigations-' + index">Completed investigations (optional)</label>
-                        <select class="form-select" :id="'graph-investigations-' + index" x-model="company.investigationIds" @change="graphResult = null" multiple size="5">
+                        <select class="form-select" :id="'graph-investigations-' + index" x-model="company.investigationIds" @change="graphEdited()" multiple size="5">
                           <template x-for="inv in graphInvestigations" :key="inv.id">
                             <option :value="String(inv.id)" x-text="'#' + inv.id + ' — ' + inv.target + ' (' + inv.target_type + ')'"></option>
                           </template>
                         </select>
                         <label class="form-label" :for="'graph-btc-' + index">BTC addresses (optional, one per line)</label>
-                        <textarea class="form-input" :id="'graph-btc-' + index" x-model="company.btcWallets" @input="graphResult = null" rows="2"></textarea>
+                        <textarea class="form-input" :id="'graph-btc-' + index" x-model="company.btcWallets" @input="graphEdited()" rows="2"></textarea>
                         <label class="form-label" :for="'graph-tron-' + index">USDT TRC-20 addresses (optional, one per line)</label>
-                        <textarea class="form-input" :id="'graph-tron-' + index" x-model="company.tronWallets" @input="graphResult = null" rows="2"></textarea>
-                        <button class="btn btn-sm btn-secondary" x-show="graphCompanies.length > 2" @click="graphCompanies.splice(index, 1); graphResult = null">Remove company</button>
+                        <textarea class="form-input" :id="'graph-tron-' + index" x-model="company.tronWallets" @input="graphEdited()" rows="2"></textarea>
+                        <button class="btn btn-sm btn-secondary" x-show="graphCompanies.length > 2" @click="graphCompanies.splice(index, 1); graphEdited()">Remove company</button>
                       </div>
                     </template>
                     <div class="flex gap-2">
-                      <button class="btn btn-sm btn-secondary" :disabled="graphCompanies.length >= 20" @click="graphCompanies.push({ name: '', investigationIds: [], btcWallets: '', tronWallets: '' }); graphResult = null">Add company</button>
+                      <button class="btn btn-sm btn-secondary" :disabled="graphCompanies.length >= 20" @click="graphCompanies.push({ name: '', investigationIds: [], btcWallets: '', tronWallets: '' }); graphEdited()">Add company</button>
                       <button class="btn btn-sm btn-primary" :disabled="graphLoading" @click="buildConnections()" x-text="graphLoading ? 'Building…' : 'Build graph'"></button>
                     </div>
                     <template x-if="graphResult">
                       <div class="mt-4">
+                        <p class="text-sm" x-show="graphSnapshot" x-text="graphSnapshot ? 'Saved snapshot #' + graphSnapshot.id + ' · ' + graphSnapshot.created_at + ' · SHA-256 ' + graphSnapshot.sha256 + ' (integrity check only; unsigned)' : ''"></p>
+                        <template x-if="caseChanges">
+                          <div class="card mb-4">
+                            <strong>Changes since the previous snapshot</strong>
+                            <p class="text-sm" x-text="'New indicators: ' + (caseChanges.new_indicators.map(item => item.type + ': ' + item.value).join(', ') || 'none')"></p>
+                            <p class="text-sm" x-text="'Not observed again: ' + (caseChanges.not_observed_again.map(item => item.type + ': ' + item.value).join(', ') || 'none')"></p>
+                            <p class="text-sm" x-text="caseChanges.notice"></p>
+                          </div>
+                        </template>
                         <p class="text-sm" x-text="graphResult.notice"></p>
                         <p class="text-sm" x-text="'TLS certificate findings: ' + graphResult.certificate_coverage.tls_findings + '; usable SHA-256 fingerprints: ' + graphResult.certificate_coverage.available + '; missing: ' + graphResult.certificate_coverage.missing + '; malformed records: ' + graphResult.certificate_coverage.malformed + '; invalid fingerprints: ' + graphResult.certificate_coverage.invalid + '. CT-log findings are not compared.'"></p>
                         <p class="text-sm" x-text="'TLS endpoint IPs: ' + graphResult.tls_endpoint_coverage.available + ' usable; ' + graphResult.tls_endpoint_coverage.missing + ' missing; ' + graphResult.tls_endpoint_coverage.malformed + ' malformed records; ' + graphResult.tls_endpoint_coverage.invalid + ' invalid IPs.'"></p>
                         <p class="text-sm" x-text="'Network open-port findings: ' + graphResult.network_coverage.open_port_findings + '; usable IPs: ' + graphResult.network_coverage.available + '; missing: ' + graphResult.network_coverage.missing + '; malformed records: ' + graphResult.network_coverage.malformed + '; invalid IPs: ' + graphResult.network_coverage.invalid + '.'"></p>
                         <p class="text-sm" x-show="graphResult.shared_indicators.length === 0">No shared indicators found in the supplied assignments.</p>
                         <template x-for="indicator in graphResult.shared_indicators" :key="indicator.type + ':' + indicator.value">
-                          <div class="card mb-4">
+                          <div class="card mb-4" x-data="{ reviewStatus: indicator.review ? indicator.review.status : 'unreviewed', reviewNote: indicator.review ? indicator.review.note : '' }">
                             <strong x-text="indicator.type + ': ' + indicator.value"></strong>
+                            <template x-if="graphSnapshot">
+                              <div class="text-sm">
+                                <span x-show="indicator.review" x-text="indicator.review ? 'Review: ' + indicator.review.status + ' by ' + indicator.review.reviewer + ' on ' + indicator.review.updated_at : ''"></span>
+                                <span x-show="!indicator.review">Not reviewed.</span>
+                                <label class="form-label" :for="'review-status-' + indicator.type + indicator.value">Review status (an analyst judgement, not verification)</label>
+                                <select class="form-select" :id="'review-status-' + indicator.type + indicator.value" x-model="reviewStatus">
+                                  <option value="unreviewed">Not reviewed</option>
+                                  <option value="follow_up">Needs follow-up</option>
+                                  <option value="dismissed">Dismissed as unrelated</option>
+                                  <option value="corroborated">Corroborated by other evidence</option>
+                                </select>
+                                <label class="form-label" :for="'review-note-' + indicator.type + indicator.value">Basis for the decision (required to dismiss or corroborate)</label>
+                                <textarea class="form-input" :id="'review-note-' + indicator.type + indicator.value" x-model="reviewNote" maxlength="2000" rows="2"></textarea>
+                                <button class="btn btn-sm btn-secondary" @click="reviewIndicator(indicator, reviewStatus, reviewNote)">Save review</button>
+                              </div>
+                            </template>
                             <template x-for="connection in indicator.companies" :key="connection.company_index">
                               <div style="margin-top:8px;">
                                 <span aria-hidden="true">↳ </span><strong x-text="graphResult.companies[connection.company_index].name"></strong>
