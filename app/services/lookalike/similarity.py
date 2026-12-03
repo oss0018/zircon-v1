@@ -8,6 +8,11 @@ from __future__ import annotations
 import unicodedata
 from typing import Dict
 
+try:  # rapidfuzz is a declared dependency; resolved once, not per call
+    from rapidfuzz import fuzz as _fuzz  # type: ignore
+except ImportError:  # pragma: no cover
+    _fuzz = None
+
 # ── Confusable map: Unicode char → ASCII equivalent ───────────────────────────
 # Covers all Cyrillic↔Latin and Greek↔Latin mappings derived from
 # UNICODE_HOMOGLYPHS in generators.py (reverse mapping).
@@ -96,15 +101,13 @@ class SimilarityCalculator:
             return 1.0
         if not s1 or not s2:
             return 0.0
-        try:
-            from rapidfuzz import fuzz  # type: ignore
-            return fuzz.ratio(s1, s2) / 100.0
-        except ImportError:
-            # Pure-Python fallback
-            from app.services.lookalike.generators import _simple_levenshtein
-            dist = _simple_levenshtein(s1, s2)
-            max_len = max(len(s1), len(s2))
-            return 1.0 - dist / max_len if max_len else 1.0
+        if _fuzz is not None:
+            return _fuzz.ratio(s1, s2) / 100.0
+        # Pure-Python fallback
+        from app.services.lookalike.generators import _simple_levenshtein
+        dist = _simple_levenshtein(s1, s2)
+        max_len = max(len(s1), len(s2))
+        return 1.0 - dist / max_len if max_len else 1.0
 
     def _normalise(self, label: str) -> str:
         """Lowercase and NFKD-normalise."""

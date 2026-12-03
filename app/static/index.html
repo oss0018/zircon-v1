@@ -1706,6 +1706,7 @@
                   <span class="badge badge-red">Registered <span x-text="scanProgress.summary && scanProgress.summary.registered"></span></span>
                   <span class="badge badge-green">Trusted <span x-text="scanProgress.summary && scanProgress.summary.trusted"></span></span>
                   <span class="badge badge-gray">Unregistered <span x-text="scanProgress.summary && scanProgress.summary.unregistered"></span></span>
+                  <span class="badge badge-yellow" x-show="scanProgress.summary && scanProgress.summary.truncated > 0" title="Variants dropped because this rule's Max Variants cap was reached">Over cap <span x-text="scanProgress.summary && scanProgress.summary.truncated"></span></span>
                 </div>
                 <div x-show="scanProgress.results.length > 0" style="max-height:180px;overflow:auto;">
                   <template x-for="item in scanProgress.results" :key="item.fqdn + '-' + item.checked">
@@ -1732,6 +1733,7 @@
                       <span class="badge badge-blue">Raw <span x-text="quickPreview.data.raw_count"></span></span>
                       <span class="badge badge-green">Filtered <span x-text="quickPreview.data.filtered_count"></span></span>
                       <span class="badge badge-gray">Filtered out <span x-text="quickPreview.data.filtered_out"></span></span>
+                      <span class="badge badge-yellow" x-show="quickPreview.data.truncated > 0" title="Variants dropped because this rule's Max Variants cap was reached">Over cap <span x-text="quickPreview.data.truncated"></span></span>
                       <span class="badge badge-yellow">Threshold <span x-text="quickPreview.data.threshold_pct"></span>%</span>
                     </div>
                   </template>
@@ -1780,9 +1782,9 @@
                             <td><span :class="rule.active ? 'badge badge-green' : 'badge badge-gray'" x-text="rule.active ? 'Yes' : 'No'"></span></td>
                             <td>
                               <div class="flex gap-2" style="flex-wrap:wrap;">
-                                <button class="btn btn-sm btn-primary" @click="runRuleScan(rule)" :disabled="scanProgress.running">Scan</button>
-                                <button class="btn btn-sm btn-secondary" @click="triggerWatchMode(rule)">Trigger Watch</button>
-                                <button class="btn btn-sm btn-secondary" @click="previewRule(rule)">Preview</button>
+                                <button class="btn btn-sm btn-primary" @click="runRuleScan(rule)" :disabled="scanProgress.running" title="Generate this rule's look-alike variants (using its TLD list) and check each one for DNS, web, WHOIS and threat signals">Scan</button>
+                                <button class="btn btn-sm btn-secondary" @click="triggerWatchMode(rule)" title="Check the newly-registered-domains feed for names similar to this rule. Does not use the TLD list or Max Variants">Trigger Watch</button>
+                                <button class="btn btn-sm btn-secondary" @click="previewRule(rule)" title="Count the variants this rule would scan. No network lookups">Preview</button>
                                 <button class="btn btn-sm btn-secondary" @click="viewRuleDomains(rule)">View Domains</button>
                                 <button class="btn btn-sm btn-secondary" @click="openEditRuleModal(rule)">Edit</button>
                                 <button class="btn btn-sm btn-danger" @click="deleteRule(rule)">Delete</button>
@@ -2030,21 +2032,22 @@
                     <div class="form-group">
                       <label class="form-label">TLD List</label>
                       <select class="form-select" x-model="ruleForm.tld_list" @change="scheduleRulePreview()">
-                        <optgroup label="Quick tiers">
+                        <optgroup label="Most-abused TLDs first">
                           <option value="top30">Top 30</option>
                           <option value="top100">Top 100</option>
                           <option value="top500">Top 500</option>
-                          <option value="full1500">Full 1500 (all TLDs)</option>
                         </optgroup>
-                        <optgroup label="By category">
+                        <optgroup label="Everything">
+                          <option value="all">All TLDs</option>
+                        </optgroup>
+                        <optgroup label="One category only">
                           <option value="generic">Generic (gTLD)</option>
                           <option value="country_code">Country-Code (ccTLD)</option>
                           <option value="sponsored">Sponsored (sTLD)</option>
                           <option value="restricted_generic">Restricted Generic</option>
                           <option value="infrastructure">Infrastructure (.arpa)</option>
                           <option value="test">Test / Developer</option>
-                          <option value="idn">Internationalized (IDN)</option>
-                          <option value="all">All categories combined</option>
+                          <option value="idn">Internationalized (IDN TLDs)</option>
                         </optgroup>
                       </select>
                     </div>
@@ -2056,12 +2059,13 @@
                       </select>
                     </div>
                   </div>
+                  <div class="text-muted text-sm" style="margin:-4px 0 12px;" x-text="tldListHint()"></div>
                   <div class="grid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;">
-                    <label class="card" style="padding:12px;display:flex;align-items:center;gap:8px;cursor:pointer;">
+                    <label class="card" style="padding:12px;display:flex;align-items:center;gap:8px;cursor:pointer;" title="Adds look-alike names that swap in visually similar Unicode characters (for example Cyrillic 'а' for 'a'). Independent of the IDN TLD list.">
                       <input type="checkbox" x-model="ruleForm.include_idn" @change="scheduleRulePreview()" />
-                      <span>Include IDN</span>
+                      <span>Include IDN homoglyphs</span>
                     </label>
-                    <label class="card" style="padding:12px;display:flex;align-items:center;gap:8px;cursor:pointer;">
+                    <label class="card" style="padding:12px;display:flex;align-items:center;gap:8px;cursor:pointer;" title="Adds names that differ from the domain by one flipped bit in a single character (for example acme to ecme).">
                       <input type="checkbox" x-model="ruleForm.include_bitsquatting" @change="scheduleRulePreview()" />
                       <span>Include Bitsquatting</span>
                     </label>
@@ -2072,7 +2076,8 @@
                   </div>
                   <div class="form-group">
                     <label class="form-label">Max Variants</label>
-                    <input class="form-input" type="number" min="1" max="50000" x-model.number="ruleForm.max_variants" @input="scheduleRulePreview()" />
+                    <input class="form-input" type="number" min="1" max="50000" x-model.number="ruleForm.max_variants" @input="scheduleRulePreview()" @change="clampMaxVariants()" />
+                    <div class="text-muted text-sm" style="margin-top:6px;">Between 1 and 50,000. If more variants match, the closest matches on the most popular TLDs are kept first.</div>
                   </div>
                   <div class="form-group">
                     <div class="flex justify-between items-center" style="margin-bottom:8px;">
@@ -2132,6 +2137,10 @@
                           <span class="badge badge-blue">Raw <span x-text="previewData.raw_count"></span></span>
                           <span class="badge badge-green">Filtered <span x-text="previewData.filtered_count"></span></span>
                           <span class="badge badge-gray">Filtered out <span x-text="previewData.filtered_out"></span></span>
+                          <span class="badge badge-yellow" x-show="previewData.truncated > 0">Over cap <span x-text="previewData.truncated"></span></span>
+                        </div>
+                        <div class="text-sm mb-2" style="color:var(--warning);" x-show="previewData.truncated > 0">
+                          Max Variants limits this rule to <span x-text="previewData.filtered_count"></span> variants, so <span x-text="previewData.truncated"></span> more are skipped. Raise Max Variants (up to 50,000) to include them.
                         </div>
                         <div class="text-muted text-sm">Preview updates after 1200ms when threshold or generation options change.</div>
                       </div>
